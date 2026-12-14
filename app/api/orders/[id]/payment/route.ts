@@ -1,62 +1,43 @@
-// app/api/orders/[id]/payment/route.ts
-import { verifyToken } from "@/lib/auth"
-import { cookies } from "next/headers"
-import { prisma } from "@/lib/prisma"
-import midtransClient from "midtrans-client"
-import { NextRequest, NextResponse } from "next/server"
+import { NextRequest, NextResponse } from 'next/server'
+import { getUserFromRequest } from '@/lib/auth-server'
+import { verifyToken } from '@/lib/auth'
+import { createSnapTransactionForOrder, PaymentServiceError } from '@/lib/payments/service'
 
 export async function POST(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  const cookieStore = await cookies()
-  const token = cookieStore.get("token")?.value
-  if (!token) return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
+  let user = await getUserFromRequest(req)
+  if (!user) {
+    const legacyToken = req.cookies.get('token')?.value
+    if (legacyToken) {
+      try {
+        const parsed = verifyToken(legacyToken)
+        user = { id: parsed.id, role: parsed.role as 'USER' | 'ADMIN', email: '', name: '' }
+      } catch {
+        user = null
+      }
+    }
+  }
 
-  const user = verifyToken(token)
-  if (!user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
+  if (!user) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+  }
 
   try {
     const { id } = await params
-
-    const dbUser = await prisma.user.findUnique({ where: { id: user.id } })
-
-    const order = await prisma.order.findFirst({
-      where: { id, userId: user.id },
-      include: { shoeType: true },
-    })
-    if (!order) return NextResponse.json({ error: "Order not found" }, { status: 404 })
-
-    const snap = new midtransClient.Snap({
-      isProduction: false,
-      serverKey: process.env.MIDTRANS_SERVER_KEY!,
-      clientKey: process.env.NEXT_PUBLIC_MIDTRANS_CLIENT_KEY!,
+    const result = await createSnapTransactionForOrder({
+      orderId: id,
+      requesterId: user.id,
+      isAdmin: user.role === 'ADMIN',
     })
 
-    const transaction = await snap.createTransaction({
-      transaction_details: {
-        order_id: order.id,
-        gross_amount: order.totalPrice,
-      },
-      customer_details: {
-        email: dbUser?.email ?? "",
-      },
-    } as any)
-
-    await prisma.payment.upsert({
-      where: { orderId: order.id },
-      update: { snapToken: transaction.token, status: "PENDING" },
-      create: {
-        orderId: order.id,
-        snapToken: transaction.token,
-        status: "PENDING",
-        amount: order.totalPrice,
-      },
-    })
-
-    return NextResponse.json({ token: transaction.token })
+    return NextResponse.json({ token: result.snapToken, finalPrice: result.finalPrice })
   } catch (err) {
-    console.error("POST payment error:", err)
-    return NextResponse.json({ error: String(err) }, { status: 500 })
+    if (err instanceof PaymentServiceError) {
+      return NextResponse.json({ error: err.message }, { status: err.statusCode })
+    }
+    console.error('POST payment error:', err)
+    return NextResponse.json({ error: 'Gagal memproses pembayaran' }, { status: 500 })
   }
 }

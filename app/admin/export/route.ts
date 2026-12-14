@@ -1,69 +1,73 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
-import { requireAdmin } from '@/lib/middleware'
+import { requireVerifiedAdmin } from '@/lib/middleware'
+import { generateCsvBuffer } from '@/lib/finance/exporters'
+import { getFinanceReportData } from '@/lib/finance/queries'
+import { formatDateTimeID } from '@/lib/finance/timezone'
+import { formatPaymentMethodLabel } from '@/lib/finance/validation'
 
 export async function GET(req: NextRequest) {
-  const { error } = requireAdmin(req)
+  const { error } = await requireVerifiedAdmin(req)
   if (error) return error
 
   const { searchParams } = new URL(req.url)
-  const type = searchParams.get('type') ?? 'orders' // orders | revenue
+  const type = searchParams.get('type') ?? 'orders'
 
   if (type === 'orders') {
     const orders = await prisma.order.findMany({
       orderBy: { createdAt: 'desc' },
       include: {
-        user:     { select: { name: true, email: true, phone: true } },
+        user: { select: { name: true } },
         shoeType: { select: { name: true } },
-        payment:  { select: { status: true, paymentMethod: true, paidAt: true } },
+        payment: { select: { status: true, amount: true, paymentMethod: true, paidAt: true } },
       },
     })
 
-    const header = ['No Order', 'Pelanggan', 'Email', 'Telepon', 'Layanan', 'Qty', 'Total', 'Status', 'Pembayaran', 'Tanggal'].join(',')
-    const rows   = orders.map(o => [
-      o.orderNumber,
-      `"${o.user.name}"`,
-      o.user.email,
-      o.user.phone ?? '-',
-      `"${o.shoeType.name}"`,
-      o.quantity,
-      o.totalPrice,
-      o.status,
-      o.payment?.status ?? '-',
-      new Date(o.createdAt).toLocaleDateString('id-ID'),
-    ].join(','))
+    const buf = generateCsvBuffer({
+      title: 'Export Data Order',
+      periodLabel: 'Semua Periode',
+      columns: [
+        { key: 'orderNumber', header: 'No Order', type: 'text' },
+        { key: 'customer', header: 'Pelanggan', type: 'text' },
+        { key: 'service', header: 'Layanan', type: 'text' },
+        { key: 'qty', header: 'Qty', type: 'number' },
+        { key: 'total', header: 'Total (Rp)', type: 'currency' },
+        { key: 'status', header: 'Status Order', type: 'text' },
+        { key: 'paymentStatus', header: 'Pembayaran', type: 'text' },
+        { key: 'paymentMethod', header: 'Metode', type: 'text' },
+        { key: 'createdAt', header: 'Tanggal', type: 'text' },
+      ],
+      rows: orders.map((o) => ({
+        orderNumber: o.orderNumber,
+        customer: o.user.name,
+        service: o.shoeType.name,
+        qty: o.quantity,
+        total: o.payment?.amount ?? o.totalPrice,
+        status: o.status,
+        paymentStatus: o.payment?.status ?? '-',
+        paymentMethod: formatPaymentMethodLabel(o.payment?.paymentMethod),
+        createdAt: formatDateTimeID(o.createdAt),
+      })),
+    })
 
-    const csv = [header, ...rows].join('\n')
-    return new NextResponse(csv, {
+    return new NextResponse(new Uint8Array(buf), {
       headers: {
-        'Content-Type':        'text/csv; charset=utf-8',
+        'Content-Type': 'text/csv; charset=utf-8',
         'Content-Disposition': `attachment; filename="orders-${Date.now()}.csv"`,
+        'Cache-Control': 'private, no-store',
       },
     })
   }
 
   if (type === 'revenue') {
-    const payments = await prisma.payment.findMany({
-      where:   { status: 'PAID' },
-      orderBy: { paidAt: 'desc' },
-      include: { order: { include: { user: { select: { name: true } }, shoeType: { select: { name: true } } } } },
-    })
+    const report = await getFinanceReportData('income', { period: 'all' })
+    const buf = generateCsvBuffer(report.dataset)
 
-    const header = ['No Order', 'Pelanggan', 'Layanan', 'Metode', 'Nominal', 'Tanggal Bayar'].join(',')
-    const rows   = payments.map(p => [
-      p.order.orderNumber,
-      `"${p.order.user.name}"`,
-      `"${p.order.shoeType.name}"`,
-      p.paymentMethod ?? '-',
-      p.amount,
-      p.paidAt ? new Date(p.paidAt).toLocaleDateString('id-ID') : '-',
-    ].join(','))
-
-    const csv = [header, ...rows].join('\n')
-    return new NextResponse(csv, {
+    return new NextResponse(new Uint8Array(buf), {
       headers: {
-        'Content-Type':        'text/csv; charset=utf-8',
+        'Content-Type': 'text/csv; charset=utf-8',
         'Content-Disposition': `attachment; filename="revenue-${Date.now()}.csv"`,
+        'Cache-Control': 'private, no-store',
       },
     })
   }
